@@ -2143,7 +2143,7 @@ typedef struct Shared_Key_Cache Shared_Key_Cache;
  * @param time Time object for retrieving current time.
  * @param self_secret_key Our own secret key of length CRYPTO_SECRET_KEY_SIZE,
  * it must not change during the lifetime of the cache.
- * @param timeout Number of milliseconds, after which a key should be evicted.
+ * @param timeout Number of seconds, after which a key should be evicted.
  * @param keys_per_slot There are 256 slots, this controls how many keys are stored per slot and the size of the cache.
  * @return nullptr on error.
  */
@@ -10091,11 +10091,14 @@ typedef enum Tox_Err_Group_Join {
 
 
 /**
- * Joins a group chat with specified Chat ID.
+ * Joins a group chat with specified Chat ID or reconnects to an existing group.
  *
  * This function creates a new group chat object, adds it to the chats array, and sends
  * a DHT announcement to find peers in the group associated with chat_id. Once a peer has been
  * found a join attempt will be initiated.
+ *
+ * If a group with the specified Chat ID already exists, this function will attempt
+ * to reconnect to the group and return its group number.
  *
  * @param chat_id The Chat ID of the group you wish to join. This must be TOX_GROUP_CHAT_ID_SIZE bytes.
  * @param password The password required to join the group. Set to NULL if no password is required.
@@ -10190,6 +10193,8 @@ typedef enum Tox_Err_Group_Reconnect {
  * @param group_number The group number of the group we wish to reconnect to.
  *
  * @return true on success.
+ *
+ * @deprecated Use `tox_group_join` instead.
  */
 bool tox_group_reconnect(Tox *tox, uint32_t group_number, Tox_Err_Group_Reconnect *error);
 
@@ -14011,11 +14016,15 @@ int gc_group_add(GC_Session *c, Group_Privacy_State privacy_state, const uint8_t
  *
  * Return group_number on success.
  * Return -1 if the group object fails to initialize.
- * Return -2 if chat_id is NULL or a group with chat_id already exists in the chats array.
+ * Return -2 if chat_id is NULL or a friend with chat_id as public key exists.
  * Return -3 if nick is too long.
  * Return -4 if nick is empty or nick length is zero.
  * Return -5 if there is an error setting the group password.
- * Return -6 if the Messenger friend connection fails to initialize.
+ * Return -6 if the Messenger friend connection fails to initialize, or if
+ *   reconnecting to an already joined group fails.
+ *
+ * If a group with `chat_id` already exists, this reconnects to it instead,
+ * see `gc_rejoin_group()`.
  */
 non_null(1, 2, 3) nullable(5)
 int gc_group_join(GC_Session *c, const uint8_t *chat_id, const uint8_t *nick, size_t nick_length, const uint8_t *passwd,
@@ -14031,14 +14040,15 @@ bool gc_disconnect_from_group(const GC_Session *c, GC_Chat *chat);
 
 /** @brief Disconnects from all peers in a group and attempts to reconnect.
  *
- * All self state and credentials are retained.
+ * All self state and credentials are retained, except that the group password
+ * is replaced if `passwd` is not NULL and `passwd_len` is greater than zero.
  *
  * Returns 0 on success.
  * Returns -1 if the group handler object or chat object is null.
  * Returns -2 if the Messenger friend connection fails to initialize.
  */
-non_null()
-int gc_rejoin_group(GC_Session *c, GC_Chat *chat);
+non_null(1, 2) nullable(3)
+int gc_rejoin_group(GC_Session *c, GC_Chat *chat, const uint8_t *passwd, uint16_t passwd_len);
 
 /** @brief Joins a group using the invite data received in a friend's group invite.
  *
@@ -14277,7 +14287,8 @@ bool gcc_handle_ack(const Logger *log, GC_Connection *gconn, uint64_t message_id
 
 /** @brief Sets the send_message_id and send_array_start for `gconn` to `id`.
  *
- * This should only be used to initialize a new lossless connection.
+ * This should only be used to initialize a new lossless connection or session.
+ * Messages still in the send array belong to the old one, so they are dropped.
  */
 non_null()
 void gcc_set_send_message_id(GC_Connection *gconn, uint64_t id);
@@ -21475,6 +21486,10 @@ void kill_dht(DHT *dht)
     networking_registerhandler(dht->net, NET_PACKET_LAN_DISCOVERY, nullptr, nullptr);
     cryptopacket_registerhandler(dht, CRYPTO_PACKET_NAT_PING, nullptr, nullptr);
 
+#ifdef CHECK_ANNOUNCE_NODE
+    networking_registerhandler(dht->net, NET_PACKET_DATA_SEARCH_RESPONSE, nullptr, nullptr);
+#endif /* CHECK_ANNOUNCE_NODE */
+
     shared_key_cache_free(dht->shared_keys_recv);
     shared_key_cache_free(dht->shared_keys_sent);
     ping_array_kill(dht->dht_ping_array);
@@ -22635,6 +22650,9 @@ static int tcp_relay_node_callback(void *object, uint32_t number, const IP_Port 
             return friend_add_tcp_relay(fr_c, number, ip_port, public_key);
         }
 
+        // Save the relay for the connection, which starts on the next iteration.
+        // The friend sends the relays again only 30 seconds later.
+        friend_add_tcp_relay(fr_c, number, ip_port, public_key);
         return add_tcp_relay(fr_c->net_crypto, ip_port, public_key);
     } else {
         return -1;
@@ -35911,7 +35929,7 @@ int gc_group_add(GC_Session *c, Group_Privacy_State privacy_state, const uint8_t
 int gc_group_join(GC_Session *c, const uint8_t *chat_id, const uint8_t *nick, size_t nick_length, const uint8_t *passwd,
                   uint16_t passwd_len)
 {
-    if (chat_id == nullptr || group_exists(c, chat_id) || getfriend_id(c->messenger, chat_id) != -1) {
+    if (chat_id == nullptr) {
         return -2;
     }
 
@@ -35921,6 +35939,18 @@ int gc_group_join(GC_Session *c, const uint8_t *chat_id, const uint8_t *nick, si
 
     if (nick == nullptr || nick_length == 0) {
         return -4;
+    }
+
+    GC_Chat *existing_group = gc_get_group_by_public_key(c, chat_id);
+
+    // If we're already in the group we try to reconnect to it
+    if (existing_group != nullptr) {
+        const int ret = gc_rejoin_group(c, existing_group, passwd, passwd_len);
+        return ret != 0 ? -6 : existing_group->group_number;
+    }
+
+    if (getfriend_id(c->messenger, chat_id) != -1) {
+        return -2;
     }
 
     const int group_number = create_new_group(c, nick, nick_length, false, GI_PUBLIC);
@@ -35979,10 +36009,16 @@ bool gc_disconnect_from_group(const GC_Session *c, GC_Chat *chat)
     return true;
 }
 
-int gc_rejoin_group(GC_Session *c, GC_Chat *chat)
+int gc_rejoin_group(GC_Session *c, GC_Chat *chat, const uint8_t *passwd, uint16_t passwd_len)
 {
     if (c == nullptr || chat == nullptr) {
         return -1;
+    }
+
+    if (passwd != nullptr && passwd_len > 0) {
+        if (!set_gc_password_local(chat, passwd, passwd_len)) {
+            LOGGER_WARNING(chat->log, "Failed to set new password during reconnect.");
+        }
     }
 
     chat->time_connected = 0;
@@ -37077,6 +37113,15 @@ uint16_t gcc_get_array_index(uint64_t message_id)
 
 void gcc_set_send_message_id(GC_Connection *gconn, uint64_t id)
 {
+    /* A new connection or session starts the message ids over. Messages
+     * still in the send array belong to the old session: drop them, or
+     * their old entries would block the reused ids and sending would stall.
+     */
+    for (uint16_t i = 0; i < GCC_BUFFER_SIZE; ++i)
+    {
+        clear_array_entry(&gconn->send_array[i]);
+    }
+
     gconn->send_message_id = id;
     gconn->send_array_start = id % GCC_BUFFER_SIZE;
 }
@@ -44325,12 +44370,13 @@ Messenger *new_messenger(Mono_Time *mono_time, const Random *rng, const Network 
             m->onion == nullptr || m->onion_a == nullptr || m->onion_c == nullptr || m->fr_c == nullptr) {
         kill_onion(m->onion);
         kill_onion_announce(m->onion_a);
+        /* Friend connections use the onion client, so they must be killed first. */
+        kill_friend_connections(m->fr_c);
         kill_onion_client(m->onion_c);
 #ifndef VANILLA_NACL
         kill_gca(m->group_announce);
 #endif /* VANILLA_NACL */
         netprof_kill(m->tcp_np);
-        kill_friend_connections(m->fr_c);
         kill_announcements(m->announce);
         kill_forwarding(m->forwarding);
         kill_net_crypto(m->net_crypto);
@@ -44350,9 +44396,10 @@ Messenger *new_messenger(Mono_Time *mono_time, const Random *rng, const Network 
     if (m->group_handler == nullptr) {
         kill_onion(m->onion);
         kill_onion_announce(m->onion_a);
+        /* Friend connections use the onion client, so they must be killed first. */
+        kill_friend_connections(m->fr_c);
         kill_onion_client(m->onion_c);
         kill_gca(m->group_announce);
-        kill_friend_connections(m->fr_c);
         kill_announcements(m->announce);
         kill_forwarding(m->forwarding);
         kill_net_crypto(m->net_crypto);
@@ -45343,7 +45390,8 @@ static int add_ip_port_connection(Net_Crypto *c, int crypt_connection_id, const 
     }
 
     if (net_family_is_ipv4(ip_port->ip.family)) {
-        if (!ipport_equal(ip_port, &conn->ip_portv4) && !ip_is_lan(&conn->ip_portv4.ip)) {
+        if (!ipport_equal(ip_port, &conn->ip_portv4)
+                && (!ip_is_lan(&conn->ip_portv4.ip) || ip_is_lan(&ip_port->ip))) {
             if (!bs_list_add(&c->ip_port_list, (const uint8_t *)ip_port, crypt_connection_id)) {
                 return -1;
             }
@@ -54570,6 +54618,18 @@ static void seed_all_friend_lookups(Onion_Client *onion_c)
 #define ONION_CONNECTION_SECONDS 3
 #define ONION_CONNECTED_TIMEOUT 10
 
+/** @brief Check whether the onion paths get answers.
+ *
+ * Friend searches need this, but not an announcement of our own, so they can
+ * start before we are online.
+ */
+non_null()
+static bool onion_paths_work(const Onion_Client *onion_c)
+{
+    return onion_c->path_nodes_index != 0
+           && !mono_time_is_timeout(onion_c->mono_time, onion_c->last_packet_recv, ONION_OFFLINE_TIMEOUT);
+}
+
 Onion_Connection_Status onion_connection_status(const Onion_Client *onion_c, bool lan_only_is_online)
 {
     if (onion_c->onion_connected >= ONION_CONNECTION_SECONDS) {
@@ -54662,11 +54722,14 @@ void do_onion_client(Onion_Client *onion_c)
          * path that lets TCP-only public starts approach the 5 s average /
          * 20 s soft target instead of waiting for the normal populate timer.
          */
+        const bool paths_work = onion_paths_work(onion_c);
+
         for (unsigned i = 0; i < onion_c->num_friends; ++i) {
             const Onion_Friend *o_friend = &onion_c->friends_list[i];
 
-            if (o_friend->is_valid && !o_friend->is_online
-                    && (o_friend->lookup_seed_pending || onion_friend_startup_active(o_friend, now))) {
+            if (paths_work
+                    || (o_friend->is_valid && !o_friend->is_online
+                        && (o_friend->lookup_seed_pending || onion_friend_startup_active(o_friend, now)))) {
                 do_friend(onion_c, i);
             }
         }
@@ -55326,6 +55389,7 @@ Shared_Key_Cache *shared_key_cache_new(const Mono_Time *time, const uint8_t *sel
     }
 
     res->self_secret_key = self_secret_key;
+    res->timeout = timeout;
     res->time = time;
     res->keys_per_slot = keys_per_slot;
     // We take one byte from the public key for each bucket and store keys_per_slot elements there
@@ -55386,8 +55450,7 @@ const uint8_t *shared_key_cache_lookup(Shared_Key_Cache *cache, const uint8_t pu
             continue;
         }
 
-        const bool timed_out = (bucket_start[i].time_last_requested + cache->timeout) < cur_time;
-        if (timed_out) {
+        if (mono_time_is_timeout(cache->time, bucket_start[i].time_last_requested, cache->timeout)) {
             shared_key_set_empty(&bucket_start[i]);
         }
     }
@@ -63847,7 +63910,7 @@ bool tox_group_reconnect(Tox *tox, uint32_t group_number, Tox_Err_Group_Reconnec
         return false;
     }
 
-    const int ret = gc_rejoin_group(tox->m->group_handler, chat);
+    const int ret = gc_rejoin_group(tox->m->group_handler, chat, nullptr, 0);
     tox_unlock(tox);
 
     switch (ret) {
